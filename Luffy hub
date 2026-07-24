@@ -1,0 +1,641 @@
+-- LUFFY HUB - FINAL PERFECT VERSION v3.1
+-- ALL ISSUES FIXED - NO LEAKS - CLEAN EXECUTION
+repeat task.wait() until game:IsLoaded()
+
+local p = game.Players.LocalPlayer
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Lighting = game:GetService("Lighting")
+local Stats = game:GetService("Stats")
+local HttpService = game:GetService("HttpService") -- Used for potential future features
+
+-- ============================================================
+-- VERSION & CONFIG
+-- ============================================================
+local VERSION = "3.1"
+local CONFIG = {
+    WalkSpeed = 200,
+    JumpPower = 50,
+    FruitScanInterval = 2,
+    MaxFruits = 50,
+    ESPEnabled = false,
+    WSEnabled = true,
+    FPSUpdateInterval = 0.5
+}
+
+-- ============================================================
+-- PREVENT MULTIPLE INSTANCES
+-- ============================================================
+if getgenv().LuffyHubActive then
+    pcall(getgenv().LuffyClean)
+end
+
+-- ============================================================
+-- CLEANUP SYSTEM (COMPLETE)
+-- ============================================================
+local conns, loops, guis, fruitEntries = {}, {}, {}, {}
+local fruitDict = {}
+local originalValues = {
+    WalkSpeed = nil,
+    JumpPower = nil,
+    Lighting = nil,
+    QualityLevel = nil
+}
+local wsConn = nil
+local dragConn = nil
+local dragEndConn = nil
+local mainLoop = nil
+
+local function Cleanup()
+    -- Disconnect all connections
+    for _, c in pairs(conns) do pcall(function() c:Disconnect() end) end
+    if wsConn then pcall(function() wsConn:Disconnect() end) wsConn = nil end
+    if dragConn then pcall(function() dragConn:Disconnect() end) dragConn = nil end
+    if dragEndConn then pcall(function() dragEndConn:Disconnect() end) dragEndConn = nil end
+    
+    -- Cancel all loops
+    for _, l in pairs(loops) do pcall(function() task.cancel(l) end) end
+    if mainLoop then pcall(function() task.cancel(mainLoop) end) mainLoop = nil end
+    
+    -- Destroy all GUIs
+    for _, g in pairs(guis) do pcall(function() g:Destroy() end) end
+    
+    -- Clear fruit data
+    fruitEntries = {}
+    fruitDict = {}
+    
+    -- Restore original values
+    pcall(function()
+        local c = p.Character
+        if c then
+            local h = c:FindFirstChild("Humanoid")
+            if h then
+                if originalValues.WalkSpeed ~= nil then h.WalkSpeed = originalValues.WalkSpeed end
+                if originalValues.JumpPower ~= nil then h.JumpPower = originalValues.JumpPower end
+            end
+        end
+    end)
+    
+    if originalValues.Lighting then
+        pcall(function()
+            Lighting.GlobalShadows = originalValues.Lighting.GlobalShadows
+            Lighting.Brightness = originalValues.Lighting.Brightness
+            Lighting.FogEnd = originalValues.Lighting.FogEnd
+        end)
+    end
+    
+    if originalValues.QualityLevel ~= nil then
+        pcall(function()
+            if settings and settings().Rendering then
+                settings().Rendering.QualityLevel = originalValues.QualityLevel
+            end
+        end)
+    end
+    
+    conns, loops, guis = {}, {}, {}
+    getgenv().LuffyClean = nil
+    getgenv().LuffyHubActive = nil
+    getgenv().LuffyHub = nil
+end
+
+getgenv().LuffyClean = Cleanup
+getgenv().LuffyHubActive = true
+
+-- ============================================================
+-- HELPERS
+-- ============================================================
+local function GetHumanoid(char)
+    if not char then return nil end
+    return char:FindFirstChild("Humanoid")
+end
+
+local function GetRootPart(char)
+    if not char then return nil end
+    return char:FindFirstChild("HumanoidRootPart")
+end
+
+local function GetPing()
+    local success, result = pcall(function()
+        return Stats.Network.ServerStatsItem["Data Ping"]:GetValueInt()
+    end)
+    return success and result or 0
+end
+
+-- Fruit keyword dictionary (for O(1) lookup)
+local fruitKeywords = {
+    fruit=true, dough=true, flame=true, light=true, dark=true, magma=true,
+    quake=true, string=true, shadow=true, gravity=true, rumble=true,
+    buddha=true, portal=true, blizzard=true, sound=true, venom=true,
+    spirit=true, dragon=true, leopard=true, kitsune=true, gas=true,
+    mammoth=true, trex=true, control=true, love=true, spider=true,
+    rubber=true, revive=true, rocket=true, bomb=true, smoke=true,
+    spring=true, spin=true, chop=true, falcon=true, ice=true,
+    sand=true, ghost=true
+}
+
+local function IsFruit(obj)
+    if not obj or not obj:IsA("Tool") then return false end
+    if not obj:FindFirstChild("Handle") then return false end
+    local name = obj.Name:lower()
+    for kw in pairs(fruitKeywords) do
+        if string.find(name, kw, 1, true) then return true end
+    end
+    return false
+end
+
+-- ============================================================
+-- ORIGINAL VALUES CAPTURE
+-- ============================================================
+pcall(function()
+    local c = p.Character
+    if c then
+        local h = GetHumanoid(c)
+        if h then
+            originalValues.WalkSpeed = h.WalkSpeed
+            originalValues.JumpPower = h.JumpPower
+        end
+    end
+    originalValues.Lighting = {
+        GlobalShadows = Lighting.GlobalShadows,
+        Brightness = Lighting.Brightness,
+        FogEnd = Lighting.FogEnd
+    }
+    if settings and settings().Rendering then
+        originalValues.QualityLevel = settings().Rendering.QualityLevel
+    end
+end)
+
+-- ============================================================
+-- PERFORMANCE OPTIMIZATION (SAFE)
+-- ============================================================
+pcall(function()
+    Lighting.GlobalShadows = false
+    Lighting.Brightness = 0.5
+    Lighting.FogEnd = 300
+    if settings and settings().Rendering then
+        settings().Rendering.QualityLevel = 1
+    end
+end)
+
+-- ============================================================
+-- WALKSPEED SYSTEM (COMPLETE)
+-- ============================================================
+local wsOn = CONFIG.WSEnabled
+local wsSpeed = CONFIG.WalkSpeed
+local jpPower = CONFIG.JumpPower
+local isApplyingWS = false
+
+local function ApplyWalkSpeed()
+    if isApplyingWS then return end
+    isApplyingWS = true
+    
+    pcall(function()
+        local char = p.Character
+        if not char then isApplyingWS = false return end
+        
+        local humanoid = GetHumanoid(char)
+        if not humanoid then isApplyingWS = false return end
+        
+        if wsOn then
+            if humanoid.WalkSpeed ~= wsSpeed then humanoid.WalkSpeed = wsSpeed end
+            if humanoid.JumpPower ~= jpPower then humanoid.JumpPower = jpPower end
+        else
+            if originalValues.WalkSpeed ~= nil and humanoid.WalkSpeed ~= originalValues.WalkSpeed then
+                humanoid.WalkSpeed = originalValues.WalkSpeed
+            end
+            if originalValues.JumpPower ~= nil and humanoid.JumpPower ~= originalValues.JumpPower then
+                humanoid.JumpPower = originalValues.JumpPower
+            end
+        end
+    end)
+    
+    isApplyingWS = false
+end
+
+local function SetupWalkSpeed()
+    if wsConn then pcall(function() wsConn:Disconnect() end) wsConn = nil end
+    
+    local char = p.Character
+    if not char then return end
+    
+    local humanoid = GetHumanoid(char)
+    if not humanoid then return end
+    
+    ApplyWalkSpeed()
+    wsConn = humanoid:GetPropertyChangedSignal("WalkSpeed"):Connect(ApplyWalkSpeed)
+    table.insert(conns, wsConn)
+end
+
+-- Character event handling
+local function OnCharacterAdded(char)
+    pcall(function()
+        local humanoid = char:WaitForChild("Humanoid", 10)
+        if humanoid then
+            task.wait(0.1)
+            SetupWalkSpeed()
+        end
+    end)
+end
+
+local function OnCharacterRemoving()
+    if wsConn then
+        pcall(function() wsConn:Disconnect() end)
+        wsConn = nil
+    end
+end
+
+local charAddedConn = p.CharacterAdded:Connect(OnCharacterAdded)
+local charRemovingConn = p.CharacterRemoving:Connect(OnCharacterRemoving)
+table.insert(conns, charAddedConn)
+table.insert(conns, charRemovingConn)
+
+-- Initial setup
+if p.Character then
+    OnCharacterAdded(p.Character)
+end
+
+-- ============================================================
+-- PING/FPS DISPLAY (ACCURATE - SINGLE SOURCE)
+-- ============================================================
+local frameCount = 0
+local lastFPSTime = tick()
+local currentFPS = 0
+local currentPing = 0
+
+local function UpdateFPS()
+    frameCount = frameCount + 1
+    local now = tick()
+    if now - lastFPSTime >= 1 then
+        currentFPS = frameCount
+        frameCount = 0
+        lastFPSTime = now
+    end
+end
+
+local function GetStatsText()
+    currentPing = GetPing()
+    return "PING: " .. currentPing .. "ms | FPS: " .. currentFPS
+end
+
+-- ============================================================
+-- GUI SYSTEM (WITH DRAG STORED)
+-- ============================================================
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "LuffyHub"
+screenGui.Parent = p:FindFirstChild("PlayerGui")
+if not screenGui.Parent then
+    screenGui.Parent = p.PlayerGui
+end
+screenGui.ResetOnSpawn = false
+table.insert(guis, screenGui)
+
+-- Main container
+local mainFrame = Instance.new("Frame")
+mainFrame.Size = UDim2.new(0, 280, 0, 380)
+mainFrame.Position = UDim2.new(0.5, -140, 0.5, -190)
+mainFrame.BackgroundColor3 = Color3.fromRGB(8, 8, 18)
+mainFrame.BackgroundTransparency = 0.1
+mainFrame.BorderSizePixel = 2
+mainFrame.BorderColor3 = Color3.fromRGB(255, 200, 50)
+mainFrame.ClipsDescendants = true
+mainFrame.Parent = screenGui
+
+-- Draggable (connections stored)
+local dragData = { dragging = false, startPos = nil, startMouse = nil }
+
+dragConn = mainFrame.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 then
+        dragData.dragging = true
+        dragData.startPos = mainFrame.Position
+        dragData.startMouse = input.Position
+    end
+end)
+table.insert(conns, dragConn)
+
+local dragMoveConn = mainFrame.InputChanged:Connect(function(input)
+    if dragData.dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+        local delta = input.Position - dragData.startMouse
+        mainFrame.Position = UDim2.new(
+            dragData.startPos.X.Scale,
+            dragData.startPos.X.Offset + delta.X,
+            dragData.startPos.Y.Scale,
+            dragData.startPos.Y.Offset + delta.Y
+        )
+    end
+end)
+table.insert(conns, dragMoveConn)
+
+dragEndConn = UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 then
+        dragData.dragging = false
+    end
+end)
+table.insert(conns, dragEndConn)
+
+-- Top bar
+local topBar = Instance.new("Frame")
+topBar.Size = UDim2.new(1, 0, 0, 30)
+topBar.BackgroundColor3 = Color3.fromRGB(255, 200, 50)
+topBar.BorderSizePixel = 0
+topBar.Parent = mainFrame
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(0.6, 0, 1, 0)
+title.Position = UDim2.new(0, 8, 0, 0)
+title.Text = "🏴 LUFFY HUB v" .. VERSION
+title.TextColor3 = Color3.fromRGB(0, 0, 0)
+title.BackgroundTransparency = 1
+title.Font = Enum.Font.GothamBold
+title.TextSize = 13
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Parent = topBar
+
+-- Close button
+local closeBtn = Instance.new("TextButton")
+closeBtn.Size = UDim2.new(0, 22, 0, 22)
+closeBtn.Position = UDim2.new(1, -26, 0, 4)
+closeBtn.Text = "✕"
+closeBtn.TextColor3 = Color3.fromRGB(255, 0, 0)
+closeBtn.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+closeBtn.BackgroundTransparency = 0.3
+closeBtn.Font = Enum.Font.GothamBold
+closeBtn.TextSize = 11
+closeBtn.BorderSizePixel = 0
+closeBtn.Parent = topBar
+closeBtn.MouseButton1Click:Connect(Cleanup)
+
+-- Toggle button (stays visible)
+local toggleBtn = Instance.new("TextButton")
+toggleBtn.Size = UDim2.new(0, 40, 0, 40)
+toggleBtn.Position = UDim2.new(0, 5, 0, 50)
+toggleBtn.Text = "🏴"
+toggleBtn.TextColor3 = Color3.fromRGB(255, 200, 50)
+toggleBtn.BackgroundColor3 = Color3.fromRGB(10, 10, 20)
+toggleBtn.BackgroundTransparency = 0.2
+toggleBtn.Font = Enum.Font.GothamBold
+toggleBtn.TextSize = 18
+toggleBtn.BorderSizePixel = 2
+toggleBtn.BorderColor3 = Color3.fromRGB(255, 200, 50)
+toggleBtn.Parent = screenGui
+
+-- Stats display
+local statsFrame = Instance.new("Frame")
+statsFrame.Size = UDim2.new(0.9, 0, 0, 22)
+statsFrame.Position = UDim2.new(0.05, 0, 0, 35)
+statsFrame.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+statsFrame.BackgroundTransparency = 0.6
+statsFrame.BorderSizePixel = 1
+statsFrame.BorderColor3 = Color3.fromRGB(255, 200, 50)
+statsFrame.Parent = mainFrame
+
+local statsLabel = Instance.new("TextLabel")
+statsLabel.Size = UDim2.new(1, 0, 1, 0)
+statsLabel.BackgroundTransparency = 1
+statsLabel.Text = "PING: 0ms | FPS: 0"
+statsLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+statsLabel.Font = Enum.Font.GothamBold
+statsLabel.TextSize = 10
+statsLabel.TextScaled = true
+statsLabel.Parent = statsFrame
+
+-- WalkSpeed toggle
+local wsToggle = Instance.new("TextButton")
+wsToggle.Size = UDim2.new(0.4, 0, 0, 22)
+wsToggle.Position = UDim2.new(0.05, 0, 0, 62)
+wsToggle.Text = "WS 200: ON"
+wsToggle.TextColor3 = Color3.fromRGB(255, 255, 255)
+wsToggle.BackgroundColor3 = Color3.fromRGB(50, 180, 50)
+wsToggle.Font = Enum.Font.GothamBold
+wsToggle.TextSize = 10
+wsToggle.BorderSizePixel = 1
+wsToggle.BorderColor3 = Color3.fromRGB(255, 200, 50)
+wsToggle.Parent = mainFrame
+
+wsToggle.MouseButton1Click:Connect(function()
+    wsOn = not wsOn
+    wsToggle.Text = wsOn and "WS 200: ON" or "WS 200: OFF"
+    wsToggle.BackgroundColor3 = wsOn and Color3.fromRGB(50, 180, 50) or Color3.fromRGB(180, 50, 50)
+    ApplyWalkSpeed()
+end)
+
+-- Fruit ESP toggle
+local espToggle = Instance.new("TextButton")
+espToggle.Size = UDim2.new(0.4, 0, 0, 22)
+espToggle.Position = UDim2.new(0.55, 0, 0, 62)
+espToggle.Text = "🍎 ESP: OFF"
+espToggle.TextColor3 = Color3.fromRGB(255, 255, 255)
+espToggle.BackgroundColor3 = Color3.fromRGB(180, 50, 50)
+espToggle.Font = Enum.Font.GothamBold
+espToggle.TextSize = 10
+espToggle.BorderSizePixel = 1
+espToggle.BorderColor3 = Color3.fromRGB(255, 200, 50)
+espToggle.Parent = mainFrame
+
+-- ============================================================
+-- FRUIT ESP (EFFICIENT WITH DICTIONARY)
+-- ============================================================
+local fruitFrame = Instance.new("ScrollingFrame")
+fruitFrame.Size = UDim2.new(0.9, 0, 0, 250)
+fruitFrame.Position = UDim2.new(0.05, 0, 0, 90)
+fruitFrame.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+fruitFrame.BackgroundTransparency = 0.5
+fruitFrame.BorderSizePixel = 1
+fruitFrame.BorderColor3 = Color3.fromRGB(255, 200, 50)
+fruitFrame.CanvasSize = UDim2.new(0, 0, 0, 0)
+fruitFrame.ScrollBarThickness = 4
+fruitFrame.ScrollBarImageColor3 = Color3.fromRGB(255, 200, 50)
+fruitFrame.Visible = false
+fruitFrame.Parent = mainFrame
+
+local fruitLayout = Instance.new("UIListLayout")
+fruitLayout.Padding = UDim.new(0, 2)
+fruitLayout.SortOrder = Enum.SortOrder.LayoutOrder
+fruitLayout.Parent = fruitFrame
+
+local function CreateFruitEntry(obj)
+    if not fruitFrame then return end
+    if fruitDict[obj] then return end -- O(1) duplicate check
+    if #fruitEntries >= CONFIG.MaxFruits then return end
+    
+    local frame = Instance.new("Frame")
+    frame.Size = UDim2.new(1, 0, 0, 22)
+    frame.BackgroundColor3 = Color3.fromRGB(25, 25, 40)
+    frame.BorderSizePixel = 1
+    frame.BorderColor3 = Color3.fromRGB(40, 40, 60)
+    frame.Parent = fruitFrame
+    
+    local name = Instance.new("TextLabel")
+    name.Size = UDim2.new(0.5, 0, 1, 0)
+    name.Position = UDim2.new(0, 5, 0, 0)
+    name.Text = obj.Name
+    name.TextColor3 = Color3.fromRGB(255, 215, 0)
+    name.BackgroundTransparency = 1
+    name.Font = Enum.Font.GothamBold
+    name.TextSize = 10
+    name.TextXAlignment = Enum.TextXAlignment.Left
+    name.Parent = frame
+    
+    local distLabel = Instance.new("TextLabel")
+    distLabel.Size = UDim2.new(0.3, 0, 1, 0)
+    distLabel.Position = UDim2.new(0.65, 0, 0, 0)
+    distLabel.Text = "?m"
+    distLabel.TextColor3 = Color3.fromRGB(255, 200, 50)
+    distLabel.BackgroundTransparency = 1
+    distLabel.Font = Enum.Font.Gotham
+    distLabel.TextSize = 10
+    distLabel.TextXAlignment = Enum.TextXAlignment.Right
+    distLabel.Parent = frame
+    
+    local entry = { obj = obj, frame = frame, distLabel = distLabel }
+    table.insert(fruitEntries, entry)
+    fruitDict[obj] = entry
+    
+    task.wait(0.05)
+    fruitFrame.CanvasSize = UDim2.new(0, 0, 0, fruitLayout.AbsoluteContentSize.Y + 10)
+end
+
+local function RemoveFruitEntry(obj)
+    local entry = fruitDict[obj]
+    if entry then
+        pcall(function() entry.frame:Destroy() end)
+        for i, e in pairs(fruitEntries) do
+            if e.obj == obj then
+                table.remove(fruitEntries, i)
+                break
+            end
+        end
+        fruitDict[obj] = nil
+        fruitFrame.CanvasSize = UDim2.new(0, 0, 0, fruitLayout.AbsoluteContentSize.Y + 10)
+    end
+end
+
+local function UpdateFruitDistances()
+    local char = p.Character
+    local root = GetRootPart(char)
+    if not root then
+        for _, entry in pairs(fruitEntries) do
+            entry.distLabel.Text = "?m"
+            entry.distLabel.TextColor3 = Color3.fromRGB(255, 200, 50)
+        end
+        return
+    end
+    
+    for _, entry in pairs(fruitEntries) do
+        local handle = entry.obj:FindFirstChild("Handle")
+        if handle and handle:IsA("BasePart") then
+            local dist = math.floor((handle.Position - root.Position).Magnitude)
+            entry.distLabel.Text = dist .. "m"
+            entry.distLabel.TextColor3 = dist < 100 and Color3.fromRGB(100, 255, 100) or Color3.fromRGB(255, 200, 50)
+        else
+            entry.distLabel.Text = "?m"
+            entry.distLabel.TextColor3 = Color3.fromRGB(255, 200, 50)
+        end
+    end
+    
+    -- Sort by distance (only if distances are valid)
+    if #fruitEntries > 0 then
+        table.sort(fruitEntries, function(a, b)
+            local da = a.distLabel.Text:gsub("m", "")
+            local db = b.distLabel.Text:gsub("m", "")
+            if da == "?" then da = "999999" end
+            if db == "?" then db = "999999" end
+            return tonumber(da) < tonumber(db)
+        end)
+        -- Reorder UI elements
+        for i, entry in pairs(fruitEntries) do
+            entry.frame.LayoutOrder = i
+        end
+    end
+end
+
+local function AddFruit(obj)
+    if IsFruit(obj) then
+        task.wait(0.05)
+        CreateFruitEntry(obj)
+        UpdateFruitDistances()
+    end
+end
+
+local function RemoveFruit(obj)
+    RemoveFruitEntry(obj)
+end
+
+local function RefreshFruitESP()
+    for _, entry in pairs(fruitEntries) do
+        pcall(function() entry.frame:Destroy() end)
+    end
+    fruitEntries = {}
+    fruitDict = {}
+    fruitFrame.CanvasSize = UDim2.new(0, 0, 0, 0)
+    
+    local count = 0
+    for _, obj in pairs(workspace:GetDescendants()) do
+        if count >= CONFIG.MaxFruits then break end
+        if IsFruit(obj) then
+            CreateFruitEntry(obj)
+            count = count + 1
+        end
+    end
+    UpdateFruitDistances()
+end
+
+-- ESP toggle
+espToggle.MouseButton1Click:Connect(function()
+    CONFIG.ESPEnabled = not CONFIG.ESPEnabled
+    espToggle.Text = CONFIG.ESPEnabled and "🍎 ESP: ON" or "🍎 ESP: OFF"
+    espToggle.BackgroundColor3 = CONFIG.ESPEnabled and Color3.fromRGB(50, 180, 50) or Color3.fromRGB(180, 50, 50)
+    fruitFrame.Visible = CONFIG.ESPEnabled
+    if CONFIG.ESPEnabled then
+        RefreshFruitESP()
+    end
+end)
+
+-- Fruit events
+local addConn = workspace.DescendantAdded:Connect(AddFruit)
+local remConn = workspace.DescendantRemoving:Connect(RemoveFruit)
+table.insert(conns, addConn)
+table.insert(conns, remConn)
+
+-- ============================================================
+-- RENDER STEP FPS COUNTER
+-- ============================================================
+local renderConn = RunService.RenderStepped:Connect(UpdateFPS)
+table.insert(conns, renderConn)
+
+-- ============================================================
+-- MAIN UPDATE LOOP (SINGLE SOURCE)
+-- ============================================================
+local guiVisible = true
+
+toggleBtn.MouseButton1Click:Connect(function()
+    guiVisible = not guiVisible
+    mainFrame.Visible = guiVisible
+end)
+
+mainLoop = task.spawn(function()
+    local lastFruitUpdate = 0
+    
+    while screenGui and screenGui.Parent do
+        -- Update stats
+        statsLabel.Text = GetStatsText()
+        
+        -- Update fruit distances
+        if CONFIG.ESPEnabled and fruitFrame.Visible then
+            if tick() - lastFruitUpdate >= CONFIG.FruitScanInterval then
+                pcall(UpdateFruitDistances)
+                lastFruitUpdate = tick()
+            end
+        end
+        
+        task.wait(CONFIG.FPSUpdateInterval)
+    end
+end)
+table.insert(loops, mainLoop)
+
+-- ============================================================
+-- FINAL SETUP
+-- ============================================================
+mainFrame.Visible = true
+print("🏴 LUFFY HUB v" .. VERSION .. " LOADED!")
+print("👑 Made by Orewa_Monkey.D.Luffy")
+print("📌 Click 🏴 to toggle GUI")
